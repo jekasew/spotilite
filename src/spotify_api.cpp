@@ -784,6 +784,66 @@ bool SpotifyApi::play_uri(const std::string& uri, const std::string& device_id, 
     return false;
 }
 
+bool SpotifyApi::play_payload_with_fallback(const std::string& payload, const std::string& preferred_device_name, std::string& err) {
+    int status = 0;
+    std::string body;
+    if (!api_call("PUT", "/v1/me/player/play", payload, status, body, err)) return false;
+    if (status >= 200 && status < 300) return true;
+
+    if (status == 404) {
+        std::string derr;
+        auto devs = get_devices(derr);
+        std::string target_id;
+        for (const auto& d : devs) {
+            if (!preferred_device_name.empty() && d.name == preferred_device_name) {
+                target_id = d.id;
+                break;
+            }
+        }
+        if (target_id.empty() && !devs.empty()) target_id = devs[0].id;
+        if (!target_id.empty()) {
+            err.clear();
+            if (!api_call("PUT", "/v1/me/player/play?device_id=" + url_encode(target_id), payload, status, body, err)) return false;
+            if (status >= 200 && status < 300) return true;
+        }
+    }
+    err = "Play HTTP " + std::to_string(status);
+    return false;
+}
+
+bool SpotifyApi::play_uris(const std::vector<std::string>& uris, int offset_pos, const std::string& preferred_device_name, std::string& err) {
+    if (uris.empty()) {
+        err = "Список треков пуст";
+        return false;
+    }
+    JsonArray arr;
+    size_t limit = uris.size() > 100 ? 100 : uris.size();
+    arr.reserve(limit);
+    for (size_t i = 0; i < limit; ++i) {
+        arr.emplace_back(uris[i]);
+    }
+    if (offset_pos < 0 || offset_pos >= static_cast<int>(limit)) offset_pos = 0;
+
+    JsonObject req;
+    req["uris"] = std::move(arr);
+    JsonObject off;
+    off["position"] = offset_pos;
+    req["offset"] = std::move(off);
+    return play_payload_with_fallback(JsonValue(std::move(req)).dump(), preferred_device_name, err);
+}
+
+bool SpotifyApi::play_in_context(const std::string& context_uri, const std::string& track_uri, const std::string& preferred_device_name, std::string& err) {
+    if (context_uri.empty()) return play_uri(track_uri, {}, err);
+    JsonObject req;
+    req["context_uri"] = context_uri;
+    if (!track_uri.empty() && track_uri.find(":track:") != std::string::npos) {
+        JsonObject off;
+        off["uri"] = track_uri;
+        req["offset"] = std::move(off);
+    }
+    return play_payload_with_fallback(JsonValue(std::move(req)).dump(), preferred_device_name, err);
+}
+
 bool SpotifyApi::add_to_queue(const std::string& uri, std::string& err) {
     int status = 0;
     std::string body;

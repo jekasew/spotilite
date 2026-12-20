@@ -149,6 +149,9 @@ private:
     void do_repeat();
     void do_toggle_like();
     void do_play_uri(const std::string& uri);
+    void do_play_row(int row_index, const std::string& uri);
+    void do_play_all_liked();
+    void do_play_uris_batch(std::vector<std::string> uris, int offset_pos);
     void do_queue_uri(const std::string& uri);
     void do_poll_remote();
 };

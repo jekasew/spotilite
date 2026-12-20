@@ -47,6 +47,8 @@ public:
     bool check_saved_track(const std::string& track_uri);
     bool set_saved_track(const std::string& track_uri, bool save, std::string& err);
     bool play_uri(const std::string& uri, const std::string& device_id, std::string& err);
+    bool play_uris(const std::vector<std::string>& uris, int offset_pos, const std::string& preferred_device_name, std::string& err);
+    bool play_in_context(const std::string& context_uri, const std::string& track_uri, const std::string& preferred_device_name, std::string& err);
     bool add_to_queue(const std::string& uri, std::string& err);
     bool transfer_playback(const std::string& device_id, bool play, std::string& err);
     bool fetch_player_state(PlayerSnapshot& out, std::string& err);
@@ -70,6 +72,7 @@ private:
     bool refresh_token_locked(std::string& err);
     bool api_call(const std::string& method, const std::string& path_and_query,
                   const std::string& body, int& status_out, std::string& resp_out, std::string& err);
+    bool play_payload_with_fallback(const std::string& payload, const std::string& preferred_device_name, std::string& err);
 };
 
 } // namespace sl

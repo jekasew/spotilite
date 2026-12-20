@@ -59,6 +59,7 @@ enum HitId {
     HIT_SEARCH_GO,
     HIT_LIB_SAVED,
     HIT_LIB_PLAYLISTS,
+    HIT_PLAY_ALL_LIKED,
     HIT_REFRESH_LIST,
     HIT_ACTIVATE_PC,
     HIT_RESTART_SOLOIST,
@@ -1135,8 +1136,11 @@ void MainWindow::paint_mini_mode(Gdiplus::Graphics& g, int w, int h, const Playe
                      &sf_left, &br_text);
         draw_pill(HIT_REFRESH_LIST, 338, 215, 84, 26, L"Обновить", false);
     } else if (active_tab_ == DrawerTab::Library) {
-        draw_pill(HIT_LIB_SAVED, 14, 215, 132, 26, L"Любимые треки", lib_sub_ == LibrarySub::SavedTracks);
-        draw_pill(HIT_LIB_PLAYLISTS, 152, 215, 132, 26, L"Мои плейлисты", lib_sub_ == LibrarySub::Playlists);
+        draw_pill(HIT_LIB_SAVED, 14, 215, 86, 26, L"Любимые", lib_sub_ == LibrarySub::SavedTracks);
+        if (lib_sub_ == LibrarySub::SavedTracks) {
+            draw_pill(HIT_PLAY_ALL_LIKED, 106, 215, 62, 26, L"▶ Все", true);
+        }
+        draw_pill(HIT_LIB_PLAYLISTS, lib_sub_ == LibrarySub::SavedTracks ? 174 : 106, 215, 104, 26, L"Плейлисты", lib_sub_ == LibrarySub::Playlists);
         draw_pill(HIT_REFRESH_LIST, 338, 215, 84, 26, L"Обновить", false);
     } else if (active_tab_ == DrawerTab::Devices) {
         draw_pill(HIT_ACTIVATE_PC, 14, 215, 186, 26, L"Активировать этот ПК", true);
@@ -1479,7 +1483,9 @@ void MainWindow::paint_full_mode(Gdiplus::Graphics& g, int w, int h, const Playe
                          &sf_left, &br_muted);
         }
     } else {
-        if (!context_uri.empty() && (full_section_ == FullSection::Playlist || full_section_ == FullSection::Album)) {
+        if (full_section_ == FullSection::Liked) {
+            draw_pill(HIT_PLAY_ALL_LIKED, static_cast<float>(S(686)), static_cast<float>(S(54)), static_cast<float>(S(134)), static_cast<float>(S(26)), L"▶ Играть всё", true);
+        } else if (!context_uri.empty() && (full_section_ == FullSection::Playlist || full_section_ == FullSection::Album)) {
             draw_pill(HIT_FULL_PLAY_CONTEXT, static_cast<float>(S(686)), static_cast<float>(S(54)), static_cast<float>(S(134)), static_cast<float>(S(26)), L"▶ Играть всё", true);
         }
         draw_pill(HIT_FULL_REFRESH_MAIN, static_cast<float>(S(826)), static_cast<float>(S(54)), static_cast<float>(S(78)), static_cast<float>(S(26)), L"Обновить", false);
@@ -1874,6 +1880,8 @@ void MainWindow::on_command_hit(int id, const std::string& payload, const std::s
         lib_sub_ = LibrarySub::Playlists;
         list_scroll_ = 0;
         do_load_library(lib_sub_);
+    } else if (id == HIT_PLAY_ALL_LIKED) {
+        do_play_all_liked();
     } else if (id == HIT_REFRESH_LIST) {
         if (active_tab_ == DrawerTab::Queue) do_load_queue();
         else if (active_tab_ == DrawerTab::Library) do_load_library(lib_sub_);
@@ -2034,7 +2042,7 @@ void MainWindow::on_command_hit(int id, const std::string& payload, const std::s
             }
         }
     } else if (id >= HIT_ROW_PLAY_BASE && id < HIT_ROW_QUEUE_BASE) {
-        if (!payload.empty()) do_play_uri(payload);
+        if (!payload.empty()) do_play_row(id - HIT_ROW_PLAY_BASE, payload);
     } else if (id >= HIT_ROW_QUEUE_BASE && id < HIT_ROW_DEVICE_BASE) {
         if (!payload.empty()) do_queue_uri(payload);
     } else if (id >= HIT_ROW_DEVICE_BASE && id < HIT_SIDEBAR_PL_BASE) {
@@ -2649,6 +2657,198 @@ void MainWindow::do_play_uri(const std::string& uri) {
             }
         }).detach();
     }
+}
+
+namespace {
+void run_play_uris_batch_async(std::shared_ptr<SharedCore> core, HWND hwnd, std::vector<std::string> uris, int offset_pos) {
+    if (uris.empty()) return;
+    if (offset_pos < 0 || offset_pos >= static_cast<int>(uris.size())) offset_pos = 0;
+
+    if (!core->cfg.remote_only_mode && core->soloist.is_ws_connected() && !core->soloist.snapshot().is_active_device) {
+        core->soloist.run_ctl_command("activate");
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    }
+
+    std::string err;
+    bool ok = core->api.play_uris(uris, offset_pos, core->cfg.device_name, err);
+    if (!ok && !core->cfg.remote_only_mode && core->soloist.is_ws_connected()) {
+        core->soloist.cmd_play(uris[static_cast<size_t>(offset_pos)]);
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        for (size_t i = static_cast<size_t>(offset_pos + 1); i < uris.size() && i < static_cast<size_t>(offset_pos + 25); ++i) {
+            core->soloist.cmd_add_to_queue(uris[i]);
+        }
+    }
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    if (core->shutting_down.load()) return;
+    if (!core->cfg.remote_only_mode && core->soloist.is_ws_connected()) {
+        core->soloist.cmd_refresh_queue();
+    } else {
+        PlayerSnapshot remote;
+        if (core->api.fetch_player_state(remote, err)) {
+            core->soloist.patch_remote_state(remote);
+        }
+    }
+    if (core->ui_alive.load() && IsWindow(hwnd)) PostMessageW(hwnd, WM_APP_LIST_READY, 0, 0);
+}
+} // namespace
+
+void MainWindow::do_play_uris_batch(std::vector<std::string> uris, int offset_pos) {
+    if (uris.empty()) return;
+    if (offset_pos < 0 || offset_pos >= static_cast<int>(uris.size())) offset_pos = 0;
+
+    if (!core_->api.is_signed_in()) {
+        do_play_uri(uris[static_cast<size_t>(offset_pos)]);
+        return;
+    }
+
+    auto core = core_;
+    HWND hwnd = hwnd_;
+    std::thread([core, hwnd, uris = std::move(uris), offset_pos]() mutable {
+        run_play_uris_batch_async(core, hwnd, std::move(uris), offset_pos);
+    }).detach();
+}
+
+void MainWindow::do_play_all_liked() {
+    if (!core_->api.is_signed_in()) return;
+
+    std::vector<std::string> cached_uris;
+    {
+        std::lock_guard<std::mutex> lk(core_->list_mtx);
+        const auto& src = (view_mode_ == ViewMode::Full) ? core_->full_main_items : core_->lib_items;
+        for (const auto& it : src) {
+            if (!it.is_playlist && !it.uri.empty() && it.uri.find(":track:") != std::string::npos) {
+                cached_uris.push_back(it.uri);
+                if (cached_uris.size() >= 100) break;
+            }
+        }
+    }
+
+    auto pick_start = [](const std::shared_ptr<SharedCore>& core, size_t count) -> int {
+        if (count <= 1 || !core->soloist.snapshot().shuffle) return 0;
+        return static_cast<int>(GetTickCount64() % count);
+    };
+
+    if (cached_uris.size() >= 50) {
+        if (cached_uris.size() < 100) {
+            auto core = core_;
+            HWND hwnd = hwnd_;
+            std::thread([core, hwnd, cached = std::move(cached_uris), pick_start]() mutable {
+                std::string err;
+                auto page2 = core->api.get_saved_tracks(static_cast<int>(cached.size()), 50, err);
+                for (const auto& it : page2) {
+                    if (!it.uri.empty() && cached.size() < 100) cached.push_back(it.uri);
+                }
+                if (core->shutting_down.load() || cached.empty()) return;
+                int start = pick_start(core, cached.size());
+                run_play_uris_batch_async(core, hwnd, std::move(cached), start);
+            }).detach();
+            return;
+        }
+        int start = pick_start(core_, cached_uris.size());
+        do_play_uris_batch(std::move(cached_uris), start);
+        return;
+    }
+
+    auto core = core_;
+    HWND hwnd = hwnd_;
+    std::thread([core, hwnd, pick_start]() {
+        std::string err;
+        std::vector<std::string> uris;
+        bool more = false;
+        auto p1 = core->api.get_saved_tracks(0, 50, err, &more);
+        for (const auto& it : p1) {
+            if (!it.uri.empty()) uris.push_back(it.uri);
+        }
+        if (more && uris.size() < 100) {
+            auto p2 = core->api.get_saved_tracks(50, 50, err);
+            for (const auto& it : p2) {
+                if (!it.uri.empty() && uris.size() < 100) uris.push_back(it.uri);
+            }
+        }
+        if (core->shutting_down.load() || uris.empty()) return;
+        int start = pick_start(core, uris.size());
+        run_play_uris_batch_async(core, hwnd, std::move(uris), start);
+    }).detach();
+}
+
+void MainWindow::do_play_row(int row_index, const std::string& uri) {
+    if (uri.find(":track:") == std::string::npos) {
+        do_play_uri(uri);
+        return;
+    }
+
+    bool use_context = false;
+    std::string ctx_uri;
+    std::vector<std::string> list_uris;
+    int offset_in_list = 0;
+
+    {
+        std::lock_guard<std::mutex> lk(core_->list_mtx);
+        if (view_mode_ == ViewMode::Full &&
+            (full_section_ == FullSection::Playlist || full_section_ == FullSection::Album) &&
+            !core_->full_context_uri.empty()) {
+            use_context = true;
+            ctx_uri = core_->full_context_uri;
+        } else {
+            const std::vector<TrackItem>* src = nullptr;
+            if (view_mode_ == ViewMode::Full) {
+                if (full_section_ == FullSection::Liked ||
+                    (full_section_ == FullSection::Recommendations && rec_sub_ != RecSub::Wave)) {
+                    src = &core_->full_main_items;
+                }
+            } else if (active_tab_ == DrawerTab::Library && lib_sub_ == LibrarySub::SavedTracks) {
+                src = &core_->lib_items;
+            }
+
+            if (src && !src->empty() && row_index >= 0 && row_index < static_cast<int>(src->size())) {
+                int start = std::max(0, row_index - 20);
+                int end = std::min(static_cast<int>(src->size()), start + 100);
+                for (int i = start; i < end; ++i) {
+                    const auto& it = (*src)[static_cast<size_t>(i)];
+                    if (!it.is_playlist && it.uri.find(":track:") != std::string::npos) {
+                        if (i == row_index) offset_in_list = static_cast<int>(list_uris.size());
+                        list_uris.push_back(it.uri);
+                    }
+                }
+            }
+        }
+    }
+
+    if (use_context && core_->api.is_signed_in()) {
+        auto core = core_;
+        std::thread([core, ctx_uri, uri]() {
+            if (!core->cfg.remote_only_mode && core->soloist.is_ws_connected() && !core->soloist.snapshot().is_active_device) {
+                core->soloist.run_ctl_command("activate");
+                std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            }
+            std::string err;
+            if (!core->api.play_in_context(ctx_uri, uri, core->cfg.device_name, err)) {
+                if (!core->cfg.remote_only_mode && core->soloist.is_ws_connected()) {
+                    core->soloist.cmd_play(uri);
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(400));
+            if (!core->shutting_down.load()) {
+                if (!core->cfg.remote_only_mode && core->soloist.is_ws_connected()) {
+                    core->soloist.cmd_refresh_queue();
+                } else {
+                    PlayerSnapshot remote;
+                    if (core->api.fetch_player_state(remote, err)) {
+                        core->soloist.patch_remote_state(remote);
+                    }
+                }
+            }
+        }).detach();
+        return;
+    }
+
+    if (list_uris.size() > 1) {
+        do_play_uris_batch(std::move(list_uris), offset_in_list);
+        return;
+    }
+
+    do_play_uri(uri);
 }
 
 void MainWindow::do_queue_uri(const std::string& uri) {
