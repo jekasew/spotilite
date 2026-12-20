@@ -203,8 +203,10 @@ bool MainWindow::create(HINSTANCE hInst, int nCmdShow) {
     wc.hInstance = hInst;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.lpszClassName = L"SpotiLiteMainClass";
-    tray_icon_ = create_tray_hicon();
-    wc.hIcon = tray_icon_;
+    tray_icon_ = reinterpret_cast<HICON>(LoadImageW(hInst, MAKEINTRESOURCEW(1), IMAGE_ICON, 32, 32, LR_DEFAULTCOLOR));
+    if (!tray_icon_) tray_icon_ = create_tray_hicon();
+    wc.hIcon = reinterpret_cast<HICON>(LoadImageW(hInst, MAKEINTRESOURCEW(1), IMAGE_ICON, 0, 0, LR_DEFAULTSIZE | LR_SHARED));
+    if (!wc.hIcon) wc.hIcon = tray_icon_;
     wc.hIconSm = tray_icon_;
     if (!RegisterClassExW(&wc)) return false;
 

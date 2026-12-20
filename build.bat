@@ -18,6 +18,12 @@ if %ERRORLEVEL% NEQ 0 (
 )
 
 echo Building SpotiLite.exe (C++20 Native Win32)...
+windres src/app.rc -O coff -o src/app_res.o
+if %ERRORLEVEL% NEQ 0 (
+    echo [ERROR] Resource compilation failed.
+    exit /b 1
+)
+
 g++ -std=c++20 -O2 -s -Wall -Wextra -mwindows -municode ^
     -I src ^
     src/main.cpp ^
@@ -28,10 +34,13 @@ g++ -std=c++20 -O2 -s -Wall -Wextra -mwindows -municode ^
     src/http_client.cpp ^
     src/ws_client.cpp ^
     src/config.cpp ^
+    src/app_res.o ^
     -lgdiplus -lgdi32 -luser32 -lcomctl32 -lcomdlg32 -lshell32 -ldwmapi -lwinhttp -lws2_32 -lcrypt32 -lbcrypt -lpsapi -lshlwapi -lole32 ^
     -o SpotiLite.exe
 
-if %ERRORLEVEL% NEQ 0 (
+set "BUILD_ERR=%ERRORLEVEL%"
+if exist src\app_res.o del /q src\app_res.o
+if %BUILD_ERR% NEQ 0 (
     echo [ERROR] Build failed.
     exit /b 1
 )
