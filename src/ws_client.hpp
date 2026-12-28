@@ -16,7 +16,9 @@ public:
     WsClient(const WsClient&) = delete;
     WsClient& operator=(const WsClient&) = delete;
 
-    bool connect_localhost(uint16_t port, std::string& err);
+    bool connect_localhost(uint16_t port, std::string& err, const std::atomic<bool>* running = nullptr);
+    // Call interrupt from another thread. The reader owns connect, close and rx_buf_.
+    void interrupt();
     void close();
     bool is_connected() const { return connected_.load(); }
 
@@ -26,6 +28,7 @@ public:
 private:
     uintptr_t sock_ = ~uintptr_t(0);
     std::atomic<bool> connected_{false};
+    std::mutex socket_mtx_;
     std::mutex send_mtx_;
     std::vector<uint8_t> rx_buf_;
 

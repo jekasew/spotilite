@@ -9,14 +9,43 @@ namespace sl {
 
 namespace {
 constexpr SOCKET kInvalidSock = INVALID_SOCKET;
+
+int connect_with_cancel(SOCKET s, sockaddr_in& address, const std::atomic<bool>* running) {
+    u_long nonblocking = 1;
+    if (ioctlsocket(s, FIONBIO, &nonblocking) != 0) return WSAGetLastError();
+    if (::connect(s, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0) {
+        int error = WSAGetLastError();
+        if (error != WSAEWOULDBLOCK) return error;
+        const auto deadline = GetTickCount64() + 5000;
+        for (;;) {
+            if (running && !running->load()) return WSAEINTR;
+            if (GetTickCount64() >= deadline) return WSAETIMEDOUT;
+            fd_set writable{}, failed{};
+            FD_SET(s, &writable);
+            FD_SET(s, &failed);
+            timeval timeout{0, 100000};
+            int ready = select(0, nullptr, &writable, &failed, &timeout);
+            if (ready == SOCKET_ERROR) return WSAGetLastError();
+            if (!ready) continue;
+            int size = sizeof(error);
+            if (getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&error), &size) != 0)
+                return WSAGetLastError();
+            if (error) return error;
+            break;
+        }
+    }
+    nonblocking = 0;
+    return ioctlsocket(s, FIONBIO, &nonblocking) == 0 ? 0 : WSAGetLastError();
+}
 }
 
 WsClient::~WsClient() {
     close();
 }
 
-bool WsClient::connect_localhost(uint16_t port, std::string& err) {
+bool WsClient::connect_localhost(uint16_t port, std::string& err, const std::atomic<bool>* running) {
     close();
+    if (running && !running->load()) return false;
 
     SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (s == kInvalidSock) {
@@ -36,10 +65,20 @@ bool WsClient::connect_localhost(uint16_t port, std::string& err) {
     addr.sin_port = htons(port);
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 
-    if (::connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
-        err = "connect() failed (" + std::to_string(WSAGetLastError()) + ")";
+    if (int error = connect_with_cancel(s, addr, running)) {
+        err = "connect() failed (" + std::to_string(error) + ")";
         closesocket(s);
         return false;
+    }
+
+    // Publish before the upgrade so shutdown can also interrupt a stalled handshake.
+    {
+        std::scoped_lock lock(send_mtx_, socket_mtx_);
+        if (running && !running->load()) {
+            closesocket(s);
+            return false;
+        }
+        sock_ = static_cast<uintptr_t>(s);
     }
 
     auto key_bytes = random_bytes(16);
@@ -56,7 +95,7 @@ bool WsClient::connect_localhost(uint16_t port, std::string& err) {
     int sent = ::send(s, req.data(), static_cast<int>(req.size()), 0);
     if (sent != static_cast<int>(req.size())) {
         err = "WS handshake send failed";
-        closesocket(s);
+        close();
         return false;
     }
 
@@ -67,7 +106,7 @@ bool WsClient::connect_localhost(uint16_t port, std::string& err) {
         int r = ::recv(s, buf, sizeof(buf), 0);
         if (r <= 0) {
             err = "WS handshake recv failed";
-            closesocket(s);
+            close();
             return false;
         }
         hdr.append(buf, static_cast<size_t>(r));
@@ -76,7 +115,7 @@ bool WsClient::connect_localhost(uint16_t port, std::string& err) {
     }
     if (hdr_end == std::string::npos || hdr.find(" 101 ") == std::string::npos) {
         err = "WS upgrade rejected";
-        closesocket(s);
+        close();
         return false;
     }
 
@@ -91,17 +130,34 @@ bool WsClient::connect_localhost(uint16_t port, std::string& err) {
     DWORD no_timeout = 0;
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&no_timeout), sizeof(no_timeout));
 
-    sock_ = static_cast<uintptr_t>(s);
-    connected_.store(true);
-    return true;
+    {
+        std::lock_guard lock(socket_mtx_);
+        if (!running || running->load()) {
+            connected_.store(true);
+            return true;
+        }
+    }
+    close();
+    return false;
 }
 
-void WsClient::close() {
+void WsClient::interrupt() {
+    std::lock_guard lock(socket_mtx_);
     connected_.store(false);
     SOCKET s = static_cast<SOCKET>(sock_);
     if (s != kInvalidSock) {
-        sock_ = static_cast<uintptr_t>(kInvalidSock);
         shutdown(s, SD_BOTH);
+        // Winsock may keep an already pending receive blocked after shutdown.
+        CancelIoEx(reinterpret_cast<HANDLE>(s), nullptr);
+    }
+}
+
+void WsClient::close() {
+    interrupt();
+    std::scoped_lock lock(send_mtx_, socket_mtx_);
+    SOCKET s = static_cast<SOCKET>(sock_);
+    if (s != kInvalidSock) {
+        sock_ = static_cast<uintptr_t>(kInvalidSock);
         closesocket(s);
     }
     rx_buf_.clear();
@@ -161,7 +217,7 @@ bool WsClient::send_frame(uint8_t opcode, const uint8_t* payload, size_t len) {
         int sent = ::send(s, reinterpret_cast<const char*>(frame.data() + total),
                           static_cast<int>(frame.size() - total), 0);
         if (sent <= 0) {
-            connected_.store(false);
+            interrupt();
             return false;
         }
         total += static_cast<size_t>(sent);

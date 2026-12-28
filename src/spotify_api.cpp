@@ -73,12 +73,13 @@ std::string extract_query_param(const std::string& query, const std::string& key
 SpotifyApi::SpotifyApi(AppConfig& cfg) : cfg_(cfg) {}
 
 bool SpotifyApi::is_signed_in() const {
-    std::lock_guard<std::mutex> lk(mtx_);
+    std::lock_guard lock(config_mutex);
     return !cfg_.refresh_token.empty() || !cfg_.access_token.empty();
 }
 
 void SpotifyApi::sign_out() {
-    std::lock_guard<std::mutex> lk(mtx_);
+    std::lock_guard lock(config_mutex);
+    ++auth_generation_;
     cfg_.access_token.clear();
     cfg_.refresh_token.clear();
     cfg_.token_expires_at = 0;
@@ -87,8 +88,10 @@ void SpotifyApi::sign_out() {
 
 bool SpotifyApi::login_pkce(std::string& err, const std::atomic<bool>* cancel_flag) {
     std::string client_id;
+    uint64_t generation;
     {
-        std::lock_guard<std::mutex> lk(mtx_);
+        std::lock_guard lock(config_mutex);
+        generation = auth_generation_;
         client_id = trim(cfg_.spotify_client_id);
     }
     if (client_id.empty()) {
@@ -130,7 +133,17 @@ bool SpotifyApi::login_pkce(std::string& err, const std::atomic<bool>* cancel_fl
         "&state=" + url_encode(state) +
         "&scope=" + url_encode(kScopes);
 
-    ShellExecuteW(nullptr, L"open", utf8_to_wide(auth_url).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    if (cancel_flag && cancel_flag->load()) {
+        closesocket(srv);
+        err = "Авторизация отменена";
+        return false;
+    }
+    if (reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", utf8_to_wide(auth_url).c_str(),
+                                               nullptr, nullptr, SW_SHOWNORMAL)) <= 32) {
+        closesocket(srv);
+        err = "Не удалось открыть браузер для входа";
+        return false;
+    }
 
     std::string auth_code;
     std::string oauth_err;
@@ -148,6 +161,12 @@ bool SpotifyApi::login_pkce(std::string& err, const std::atomic<bool>* cancel_fl
 
         SOCKET cli = accept(srv, nullptr, nullptr);
         if (cli == INVALID_SOCKET) continue;
+
+        DWORD timeout = 1000;
+        if (setsockopt(cli, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout)) != 0) {
+            closesocket(cli);
+            continue;
+        }
 
         char buf[4096]{};
         int r = recv(cli, buf, sizeof(buf) - 1, 0);
@@ -189,6 +208,10 @@ bool SpotifyApi::login_pkce(std::string& err, const std::atomic<bool>* cancel_fl
 
     closesocket(srv);
 
+    if (cancel_flag && cancel_flag->load()) {
+        err = "Авторизация отменена";
+        return false;
+    }
     if (auth_code.empty()) {
         err = oauth_err.empty() ? "Таймаут ожидания входа в браузере" : oauth_err;
         return false;
@@ -212,15 +235,21 @@ bool SpotifyApi::login_pkce(std::string& err, const std::atomic<bool>* cancel_fl
         return false;
     }
     JsonValue j;
-    if (!parse_json(hr.body, j) || hr.status_code != 200) {
+    if (!parse_json(hr.body, j) || hr.status_code != 200 || j.get("access_token").as_str().empty()) {
         err = "Token exchange error (" + std::to_string(hr.status_code) + ")";
         return false;
     }
 
     {
-        std::lock_guard<std::mutex> lk(mtx_);
+        std::lock_guard lock(config_mutex);
+        if ((cancel_flag && cancel_flag->load()) || generation != auth_generation_ ||
+            client_id != trim(cfg_.spotify_client_id)) {
+            err = "Авторизация отменена";
+            return false;
+        }
+        ++auth_generation_;
         cfg_.access_token = j.get("access_token").as_str();
-        if (j.has("refresh_token")) cfg_.refresh_token = j.get("refresh_token").as_str();
+        cfg_.refresh_token = j.get("refresh_token").as_str();
         int64_t exp = j.get("expires_in").as_i64(3600);
         cfg_.token_expires_at = static_cast<int64_t>(std::time(nullptr)) + exp;
         save_config(cfg_);
@@ -228,16 +257,33 @@ bool SpotifyApi::login_pkce(std::string& err, const std::atomic<bool>* cancel_fl
     return true;
 }
 
-bool SpotifyApi::refresh_token_locked(std::string& err) {
-    if (cfg_.refresh_token.empty() || trim(cfg_.spotify_client_id).empty()) {
-        err = "Требуется вход в Spotify";
-        return false;
+bool SpotifyApi::ensure_valid_token(std::string& token_out, std::string& err, bool rejected) {
+    // Only API workers wait for another refresh. The UI can read the current
+    // login state or sign out while the HTTP request is in flight.
+    std::lock_guard refresh_lock(refresh_mutex_);
+    std::string refresh_token, client_id;
+    uint64_t generation;
+    {
+        std::lock_guard lock(config_mutex);
+        int64_t now = static_cast<int64_t>(std::time(nullptr));
+        if (!cfg_.access_token.empty() && now + 60 < cfg_.token_expires_at &&
+            (!rejected || token_out != cfg_.access_token)) {
+            token_out = cfg_.access_token;
+            return true;
+        }
+        generation = auth_generation_;
+        refresh_token = cfg_.refresh_token;
+        client_id = trim(cfg_.spotify_client_id);
+        if (refresh_token.empty() || client_id.empty()) {
+            err = "Выполните вход через Spotify в Настройках";
+            return false;
+        }
     }
 
     std::string form =
         "grant_type=refresh_token"
-        "&refresh_token=" + url_encode(cfg_.refresh_token) +
-        "&client_id=" + url_encode(trim(cfg_.spotify_client_id));
+        "&refresh_token=" + url_encode(refresh_token) +
+        "&client_id=" + url_encode(client_id);
 
     HttpResponse hr = http_request(
         "POST",
@@ -250,8 +296,13 @@ bool SpotifyApi::refresh_token_locked(std::string& err) {
         return false;
     }
     JsonValue j;
-    if (!parse_json(hr.body, j) || hr.status_code != 200) {
+    if (!parse_json(hr.body, j) || hr.status_code != 200 || j.get("access_token").as_str().empty()) {
         err = "Ошибка обновления токена (" + std::to_string(hr.status_code) + ")";
+        return false;
+    }
+    std::lock_guard lock(config_mutex);
+    if (generation != auth_generation_ || refresh_token != cfg_.refresh_token || client_id != trim(cfg_.spotify_client_id)) {
+        err = "Сеанс Spotify изменился";
         return false;
     }
     cfg_.access_token = j.get("access_token").as_str();
@@ -261,21 +312,8 @@ bool SpotifyApi::refresh_token_locked(std::string& err) {
     int64_t exp = j.get("expires_in").as_i64(3600);
     cfg_.token_expires_at = static_cast<int64_t>(std::time(nullptr)) + exp;
     save_config(cfg_);
-    return true;
-}
-
-bool SpotifyApi::ensure_valid_token(std::string& token_out, std::string& err) {
-    std::lock_guard<std::mutex> lk(mtx_);
-    if (cfg_.access_token.empty() && cfg_.refresh_token.empty()) {
-        err = "Выполните вход через Spotify в Настройках";
-        return false;
-    }
-    int64_t now = static_cast<int64_t>(std::time(nullptr));
-    if (cfg_.access_token.empty() || now + 60 >= cfg_.token_expires_at) {
-        if (!refresh_token_locked(err)) return false;
-    }
     token_out = cfg_.access_token;
-    return !token_out.empty();
+    return true;
 }
 
 bool SpotifyApi::api_call(const std::string& method, const std::string& path_and_query,
@@ -297,11 +335,7 @@ bool SpotifyApi::api_call(const std::string& method, const std::string& path_and
         return false;
     }
     if (hr.status_code == 401) {
-        {
-            std::lock_guard<std::mutex> lk(mtx_);
-            if (!refresh_token_locked(err)) return false;
-            token = cfg_.access_token;
-        }
+        if (!ensure_valid_token(token, err, true)) return false;
         hdrs[0].second = "Bearer " + token;
         hr = http_request(method, url, hdrs, body);
         if (!hr.error.empty()) {
@@ -389,19 +423,24 @@ std::vector<TrackItem> SpotifyApi::get_saved_tracks(int offset, int limit, std::
         return items;
     }
     JsonValue j;
-    if (!parse_json(body, j)) return items;
+    if (!parse_json(body, j) || !j.get("items").is_arr()) {
+        err = "Не удалось прочитать список Любимых";
+        return items;
+    }
     if (has_more) *has_more = !j.get("next").is_null() && !j.get("next").as_str().empty();
     for (const auto& entry : j.get("items").as_arr()) {
         const JsonValue& tr = entry.has("item") && entry.get("item").is_obj() ? entry.get("item") : entry.get("track");
         if (!tr.is_obj()) continue;
         TrackItem ti = parse_web_track(tr);
+        ti.is_liked = 1;
         if (!ti.uri.empty()) items.push_back(std::move(ti));
     }
     return items;
 }
 
-std::vector<TrackItem> SpotifyApi::get_playlists(int offset, int limit, std::string& err) {
+std::vector<TrackItem> SpotifyApi::get_playlists(int offset, int limit, std::string& err, bool* has_more) {
     std::vector<TrackItem> items;
+    if (has_more) *has_more = false;
     std::string path = "/v1/me/playlists?limit=" + std::to_string(limit) + "&offset=" + std::to_string(offset);
     int status = 0;
     std::string body;
@@ -411,7 +450,11 @@ std::vector<TrackItem> SpotifyApi::get_playlists(int offset, int limit, std::str
         return items;
     }
     JsonValue j;
-    if (!parse_json(body, j)) return items;
+    if (!parse_json(body, j) || !j.get("items").is_arr()) {
+        err = "Не удалось прочитать список плейлистов";
+        return items;
+    }
+    if (has_more) *has_more = !j.get("next").as_str().empty();
     for (const auto& pl : j.get("items").as_arr()) {
         if (!pl.is_obj()) continue;
         TrackItem pi;
@@ -453,7 +496,7 @@ PagedTracks SpotifyApi::get_playlist_items(const std::string& playlist_uri, int 
         return out;
     }
     JsonValue j;
-    if (!parse_json(body, j)) {
+    if (!parse_json(body, j) || !j.get("items").is_arr()) {
         err = "Ошибка JSON плейлиста";
         return out;
     }
@@ -485,7 +528,10 @@ PagedTracks SpotifyApi::get_album_tracks(const std::string& album_uri, const std
         return out;
     }
     JsonValue j;
-    if (!parse_json(body, j)) return out;
+    if (!parse_json(body, j) || !j.get("items").is_arr()) {
+        err = "Не удалось прочитать список треков альбома";
+        return out;
+    }
     out.total = static_cast<int>(j.get("total").as_i64(0));
     out.has_more = !j.get("next").is_null() && !j.get("next").as_str().empty();
     for (const auto& tr : j.get("items").as_arr()) {
@@ -691,7 +737,10 @@ std::vector<TrackItem> SpotifyApi::get_queue(std::string& err) {
         return items;
     }
     JsonValue j;
-    if (!parse_json(body, j)) return items;
+    if (!parse_json(body, j) || !j.get("queue").is_arr()) {
+        err = "Не удалось прочитать очередь";
+        return items;
+    }
     for (const auto& tr : j.get("queue").as_arr()) {
         if (!tr.is_obj()) continue;
         TrackItem ti = parse_web_track(tr);
@@ -713,7 +762,10 @@ std::vector<DeviceItem> SpotifyApi::get_devices(std::string& err) {
         return out;
     }
     JsonValue j;
-    if (!parse_json(body, j)) return out;
+    if (!parse_json(body, j) || !j.get("devices").is_arr()) {
+        err = "Не удалось прочитать список устройств";
+        return out;
+    }
     for (const auto& d : j.get("devices").as_arr()) {
         DeviceItem item;
         item.id = d.get("id").as_str();
@@ -727,24 +779,149 @@ std::vector<DeviceItem> SpotifyApi::get_devices(std::string& err) {
 }
 
 bool SpotifyApi::check_saved_track(const std::string& track_uri) {
-    if (track_uri.find(":track:") == std::string::npos) return false;
-    int status = 0;
-    std::string body, err;
-    if (api_call("GET", "/v1/me/library/contains?uris=" + url_encode(track_uri), {}, status, body, err) &&
-        status == 200) {
-        JsonValue j;
-        if (parse_json(body, j) && j.is_arr() && !j.as_arr().empty()) {
-            return j.as_arr()[0].as_bool(false);
+    auto res = check_saved_tracks({track_uri});
+    return !res.empty() && res[0] == 1;
+}
+
+std::vector<int> SpotifyApi::check_saved_tracks(const std::vector<std::string>& track_uris) {
+    std::vector<int> out(track_uris.size(), -1);
+    std::vector<size_t> valid_indices;
+    for (size_t i = 0; i < track_uris.size(); ++i) {
+        if (track_uris[i].find(":track:") != std::string::npos) {
+            valid_indices.push_back(i);
         }
     }
-    std::string id = extract_spotify_id(track_uri);
-    if (api_call("GET", "/v1/me/tracks/contains?ids=" + url_encode(id), {}, status, body, err) &&
-        status == 200) {
+    for (size_t start = 0; start < valid_indices.size(); start += 40) {
+        size_t end = std::min(valid_indices.size(), start + 40);
+        std::string uris_param;
+        std::string ids_param;
+        for (size_t k = start; k < end; ++k) {
+            if (k > start) {
+                uris_param += ',';
+                ids_param += ',';
+            }
+            const std::string& u = track_uris[valid_indices[k]];
+            uris_param += url_encode(u);
+            ids_param += url_encode(extract_spotify_id(u));
+        }
+
+        int status = 0;
+        std::string body, err;
         JsonValue j;
-        if (parse_json(body, j) && j.is_arr() && !j.as_arr().empty()) {
-            return j.as_arr()[0].as_bool(false);
+        bool ok = api_call("GET", "/v1/me/library/contains?uris=" + uris_param, {}, status, body, err) &&
+                  status == 200 && parse_json(body, j) && j.is_arr();
+        if (!ok) {
+            body.clear();
+            err.clear();
+            ok = api_call("GET", "/v1/me/tracks/contains?ids=" + ids_param, {}, status, body, err) &&
+                 status == 200 && parse_json(body, j) && j.is_arr();
+        }
+        if (ok) {
+            const auto& arr = j.as_arr();
+            for (size_t k = start; k < end && (k - start) < arr.size(); ++k) {
+                out[valid_indices[k]] = arr[k - start].as_bool(false) ? 1 : 0;
+            }
         }
     }
+    return out;
+}
+
+bool SpotifyApi::fetch_lyrics_lrclib(const std::string& artist, const std::string& track, const std::string& album, int64_t duration_ms, LyricsData& out) {
+    out = LyricsData{};
+    out.track_title = track;
+    out.artist_name = artist;
+
+    std::string tr_clean = trim(track);
+    std::string ar_clean = trim(artist);
+    if (tr_clean.empty()) {
+        out.error = "Нет названия трека для поиска текста";
+        return false;
+    }
+
+    auto comma = ar_clean.find(',');
+    std::string primary_artist = trim(comma == std::string::npos ? ar_clean : ar_clean.substr(0, comma));
+    std::vector<std::pair<std::string, std::string>> headers = {
+        {"User-Agent", "SpotiLite/1.3 (https://github.com/jekasew/spotilite)"}
+    };
+
+    auto fill_from_record = [&](const JsonValue& rec) -> bool {
+        if (!rec.is_obj()) return false;
+        out.instrumental = rec.get("instrumental").as_bool(false);
+        std::string synced = trim(rec.get("syncedLyrics").as_str());
+        std::string plain = trim(rec.get("plainLyrics").as_str());
+        if (!synced.empty()) {
+            out.synced = true;
+            out.lines = parse_lrc_lines(synced);
+            out.loaded = !out.lines.empty();
+            out.source_note = "LRCLIB (синхронизированный текст)";
+            return out.loaded;
+        }
+        if (!plain.empty()) {
+            out.synced = false;
+            out.lines = split_plain_lyrics(plain);
+            out.loaded = !out.lines.empty();
+            out.source_note = "LRCLIB (обычный текст)";
+            return out.loaded;
+        }
+        if (out.instrumental) {
+            out.loaded = true;
+            out.source_note = "LRCLIB (инструментальная композиция)";
+            return true;
+        }
+        return false;
+    };
+
+    auto try_exact = [&](const std::string& ar) -> bool {
+        if (ar.empty()) return false;
+        std::string url = "https://lrclib.net/api/get?track_name=" + url_encode(tr_clean) +
+                          "&artist_name=" + url_encode(ar);
+        if (!trim(album).empty()) url += "&album_name=" + url_encode(trim(album));
+        if (duration_ms > 0) url += "&duration=" + std::to_string(std::max<int64_t>(1, duration_ms / 1000));
+        HttpResponse r = http_request("GET", url, headers, {}, 9000);
+        if (r.status_code == 200) {
+            JsonValue j;
+            if (parse_json(r.body, j) && fill_from_record(j)) return true;
+        }
+        return false;
+    };
+
+    if (try_exact(ar_clean)) return true;
+    if (primary_artist != ar_clean && try_exact(primary_artist)) return true;
+
+    // Fallback fuzzy search via /api/search
+    std::string surl = "https://lrclib.net/api/search?track_name=" + url_encode(tr_clean);
+    if (!primary_artist.empty()) surl += "&artist_name=" + url_encode(primary_artist);
+    HttpResponse sr = http_request("GET", surl, headers, {}, 9000);
+    if (sr.status_code == 200) {
+        JsonValue arr;
+        if (parse_json(sr.body, arr) && arr.is_arr() && !arr.as_arr().empty()) {
+            double target_s = duration_ms > 0 ? static_cast<double>(duration_ms) / 1000.0 : -1.0;
+            const JsonValue* best = nullptr;
+            double best_score = 1e9;
+            for (const auto& item : arr.as_arr()) {
+                if (!item.is_obj()) continue;
+                bool has_synced = !trim(item.get("syncedLyrics").as_str()).empty();
+                bool has_plain = !trim(item.get("plainLyrics").as_str()).empty();
+                bool inst = item.get("instrumental").as_bool(false);
+                if (!has_synced && !has_plain && !inst) continue;
+                double score = has_synced ? 0.0 : (has_plain ? 10.0 : 40.0);
+                if (target_s > 0.0 && item.has("duration")) {
+                    double dur = item.get("duration").as_num(target_s);
+                    score += std::abs(dur - target_s);
+                }
+                if (!best || score < best_score) {
+                    best = &item;
+                    best_score = score;
+                }
+            }
+            if (best && fill_from_record(*best)) return true;
+        }
+    } else if (sr.status_code == 0 && !sr.error.empty()) {
+        out.error = "Не удалось подключиться к LRCLIB (" + sr.error + ")";
+        return false;
+    }
+
+    out.error = "Текст для этого трека не найден в базе LRCLIB";
     return false;
 }
 

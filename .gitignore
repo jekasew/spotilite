@@ -10,3 +10,6 @@ bin/
 *.obj
 *.zip
 *.log
+
+# Incremental object files, test executables and temporary test config
+/build/

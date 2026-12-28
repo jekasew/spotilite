@@ -1,0 +1,25 @@
+name: Windows x64
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-make
+      - name: Compile, test and check the portable binary
+        shell: msys2 {0}
+        run: |
+          mkdir -p build
+          mingw32-make -j4 all test examples
+          if objdump -p build/SpotiLite.exe | grep -E 'DLL Name: (libgcc|libwinpthread|libstdc[+][+])' ; then exit 1; fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SpotiLite-Windows-x64
+          path: build/SpotiLite.exe

@@ -7,6 +7,8 @@
 
 namespace sl {
 
+void stop_http_requests();
+
 struct HttpResponse {
     int status_code = 0;
     std::string body;

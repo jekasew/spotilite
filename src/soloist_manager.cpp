@@ -36,7 +36,8 @@ bool read_small_file(const std::wstring& path, std::string& out) {
     return !out.empty();
 }
 
-bool store_api_key_with_soloist(const std::wstring& exe, const std::wstring& data_dir, const std::string& key) {
+bool store_api_key_with_soloist(const std::wstring& exe, const std::wstring& data_dir,
+                                const std::string& key, const std::atomic<bool>& running) {
     SECURITY_ATTRIBUTES sa{};
     sa.nLength = sizeof(sa);
     sa.bInheritHandle = TRUE;
@@ -68,7 +69,9 @@ bool store_api_key_with_soloist(const std::wstring& exe, const std::wstring& dat
     WriteFile(wr, line.data(), static_cast<DWORD>(line.size()), &written, nullptr);
     CloseHandle(wr);
 
-    DWORD wait = WaitForSingleObject(pi.hProcess, 4000);
+    DWORD wait = WAIT_TIMEOUT;
+    for (int i = 0; i < 40 && running.load() && wait == WAIT_TIMEOUT; ++i)
+        wait = WaitForSingleObject(pi.hProcess, 100);
     DWORD exit_code = 1;
     if (wait == WAIT_OBJECT_0) {
         GetExitCodeProcess(pi.hProcess, &exit_code);
@@ -175,7 +178,8 @@ void SoloistManager::set_notify_callback(NotifyFn cb) {
 }
 
 void SoloistManager::start(const AppConfig& cfg) {
-    stop();
+    std::lock_guard lifecycle(lifecycle_mtx_);
+    stop_locked();
     {
         std::lock_guard<std::mutex> lk(mtx_);
         cfg_ = cfg;
@@ -193,15 +197,23 @@ void SoloistManager::start(const AppConfig& cfg) {
 }
 
 void SoloistManager::stop() {
+    std::lock_guard lifecycle(lifecycle_mtx_);
+    stop_locked();
+}
+
+void SoloistManager::stop_locked() {
     running_.store(false);
-    ws_.close();
-    terminate_soloist_process();
+    ws_.interrupt();
     if (worker_.joinable()) {
         worker_.join();
     }
+    // The worker owns the receive buffer and process handles until it has exited.
+    ws_.close();
+    terminate_soloist_process();
     std::lock_guard<std::mutex> lk(mtx_);
     state_.soloist_running = false;
     state_.ws_connected = false;
+    state_.playing = false;
 }
 
 void SoloistManager::restart(const AppConfig& cfg) {
@@ -246,6 +258,7 @@ void SoloistManager::patch_queue(std::vector<TrackItem> items) {
     NotifyFn cb;
     {
         std::lock_guard<std::mutex> lk(mtx_);
+        ++state_.queue_revision;
         state_.queue = std::move(items);
         cb = notify_cb_;
     }
@@ -287,6 +300,7 @@ void SoloistManager::set_enrichment(const std::string& track_uri, const std::str
 }
 
 bool SoloistManager::is_process_alive() const {
+    std::lock_guard lk(mtx_);
     if (!proc_handle_) return false;
     return WaitForSingleObject(static_cast<HANDLE>(proc_handle_), 0) == WAIT_TIMEOUT;
 }
@@ -310,14 +324,14 @@ bool SoloistManager::launch_soloist_process(std::string& err) {
 
     std::wstring data_dir = get_soloist_data_dir();
     std::wstring cache_dir = get_soloist_cache_dir();
-    active_exe_path_ = exe;
-    active_data_dir_ = data_dir;
+    if (!running_.load()) return false;
 
     // Remove stale port files before starting
     DeleteFileW((data_dir + L"\\ws.port").c_str());
     DeleteFileW((data_dir + L"\\ws.addr").c_str());
 
-    bool key_stored = store_api_key_with_soloist(exe, data_dir, trim(cfg.soloist_api_key));
+    bool key_stored = store_api_key_with_soloist(exe, data_dir, trim(cfg.soloist_api_key), running_);
+    if (!running_.load()) return false;
 
     std::wstring dev_name = utf8_to_wide(cfg.device_name.empty() ? "SpotiLite" : cfg.device_name);
     int cache_mb = cfg.cache_size_mb < 100 ? 100 : cfg.cache_size_mb;
@@ -347,6 +361,7 @@ bool SoloistManager::launch_soloist_process(std::string& err) {
     si.wShowWindow = SW_HIDE;
 
     PROCESS_INFORMATION pi{};
+    if (!running_.load()) return false;
     if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
         err = "Ошибка запуска soloist.exe (" + std::to_string(GetLastError()) + ")";
         return false;
@@ -356,19 +371,29 @@ bool SoloistManager::launch_soloist_process(std::string& err) {
         AssignProcessToJobObject(static_cast<HANDLE>(job_handle_), pi.hProcess);
     }
     CloseHandle(pi.hThread);
+    std::lock_guard lk(mtx_);
     proc_handle_ = pi.hProcess;
+    active_exe_path_ = std::move(exe);
+    active_data_dir_ = std::move(data_dir);
     return true;
 }
 
 void SoloistManager::terminate_soloist_process() {
-    if (proc_handle_) {
-        HANDLE ph = static_cast<HANDLE>(proc_handle_);
+    HANDLE ph;
+    {
+        std::lock_guard lk(mtx_);
+        ph = static_cast<HANDLE>(proc_handle_);
+        proc_handle_ = nullptr;
+        active_exe_path_.clear();
+        active_data_dir_.clear();
+        state_.soloist_running = false;
+    }
+    if (ph) {
         if (WaitForSingleObject(ph, 0) == WAIT_TIMEOUT) {
             TerminateProcess(ph, 0);
             WaitForSingleObject(ph, 1500);
         }
         CloseHandle(ph);
-        proc_handle_ = nullptr;
     }
     if (job_handle_) {
         CloseHandle(static_cast<HANDLE>(job_handle_));
@@ -377,9 +402,15 @@ void SoloistManager::terminate_soloist_process() {
 }
 
 void SoloistManager::worker_loop() {
+    auto retry_delay = [this](int ms) {
+        for (; ms > 0 && running_.load(); ms -= 100)
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    };
     while (running_.load()) {
         std::string launch_err;
         if (!launch_soloist_process(launch_err)) {
+            terminate_soloist_process();
+            if (!running_.load()) break;
             NotifyFn cb;
             {
                 std::lock_guard<std::mutex> lk(mtx_);
@@ -416,25 +447,27 @@ void SoloistManager::worker_loop() {
         if (!running_.load()) break;
 
         if (port == 0) {
+            bool dead = !is_process_alive();
+            terminate_soloist_process();
             NotifyFn cb;
             {
                 std::lock_guard<std::mutex> lk(mtx_);
                 state_.ws_connected = false;
-                state_.status_text = is_process_alive()
-                    ? "Soloist не открыл ws.port"
-                    : "Soloist завершился (проверьте API Key / 90-дневную сборку)";
+                state_.soloist_expired = dead;
+                state_.status_text = dead
+                    ? "Soloist завершился: обновите сборку или проверьте API Key"
+                    : "Soloist не открыл ws.port";
                 cb = notify_cb_;
             }
             if (cb) cb(false);
-            terminate_soloist_process();
-            for (int w = 0; w < 30 && running_.load(); ++w) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(100));
-            }
+            retry_delay(3000);
             continue;
         }
 
         std::string ws_err;
-        if (!ws_.connect_localhost(port, ws_err)) {
+        if (!ws_.connect_localhost(port, ws_err, &running_)) {
+            terminate_soloist_process();
+            if (!running_.load()) break;
             NotifyFn cb;
             {
                 std::lock_guard<std::mutex> lk(mtx_);
@@ -443,16 +476,18 @@ void SoloistManager::worker_loop() {
                 cb = notify_cb_;
             }
             if (cb) cb(false);
-            std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+            retry_delay(1000);
             continue;
         }
+        if (!running_.load()) break;
 
         {
             NotifyFn cb;
             {
                 std::lock_guard<std::mutex> lk(mtx_);
                 state_.ws_connected = true;
-                state_.status_text = "Подключено к Soloist (ожидание Spotify...)";
+                state_.soloist_expired = false;
+                state_.status_text = "Подключено к Soloist (ожидание Spotify)";
                 cb = notify_cb_;
             }
             if (cb) cb(false);
@@ -467,6 +502,7 @@ void SoloistManager::worker_loop() {
         }
 
         ws_.close();
+        terminate_soloist_process();
         if (!running_.load()) break;
 
         {
@@ -480,8 +516,7 @@ void SoloistManager::worker_loop() {
             }
             if (cb) cb(false);
         }
-        terminate_soloist_process();
-        std::this_thread::sleep_for(std::chrono::milliseconds(800));
+        retry_delay(800);
     }
 }
 
@@ -589,6 +624,7 @@ void SoloistManager::handle_ws_message(const std::string& json_text) {
             state_.status_text = state_.playing ? ("Играет (" + cfg_.device_name + ")") : ("Пауза (" + cfg_.device_name + ")");
         } else if (type == "position_sync") {
             apply_position(root);
+            if (state_.playing) return; // The UI already interpolates on its playback timer.
         } else if (type == "volume_changed") {
             if (root.has("volume")) state_.volume = static_cast<int>(root.get("volume").as_i64(state_.volume));
         } else if (type == "options_changed") {
@@ -598,6 +634,7 @@ void SoloistManager::handle_ws_message(const std::string& json_text) {
             if (root.has("is_active")) state_.is_active_device = root.get("is_active").as_bool(state_.is_active_device);
             if (root.has("device_name")) state_.active_device_name = root.get("device_name").as_str();
         } else if (type == "queue_changed") {
+            ++state_.queue_revision;
             state_.queue.clear();
             const JsonValue& upcoming = root.has("upcoming") ? root.get("upcoming")
                                         : (root.has("items") ? root.get("items") : root.get("queue"));
@@ -702,14 +739,20 @@ bool SoloistManager::cmd_refresh_state() {
 }
 
 bool SoloistManager::run_ctl_command(const std::string& subcmd) {
-    if (active_exe_path_.empty() || active_data_dir_.empty()) return false;
+    std::wstring exe, data_dir;
+    {
+        std::lock_guard lk(mtx_);
+        if (!running_.load() || active_exe_path_.empty() || active_data_dir_.empty()) return false;
+        exe = active_exe_path_;
+        data_dir = active_data_dir_;
+    }
     STARTUPINFOW si{};
     si.cb = sizeof(si);
     si.dwFlags = STARTF_USESHOWWINDOW;
     si.wShowWindow = SW_HIDE;
 
-    std::wstring cmd = L"\"" + active_exe_path_ + L"\" ctl " + utf8_to_wide(subcmd) +
-                       L" --data-dir \"" + active_data_dir_ + L"\"";
+    std::wstring cmd = L"\"" + exe + L"\" ctl " + utf8_to_wide(subcmd) +
+                       L" --data-dir \"" + data_dir + L"\"";
     PROCESS_INFORMATION pi{};
     if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
         return false;

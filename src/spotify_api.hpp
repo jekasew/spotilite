@@ -34,7 +34,7 @@ public:
 
     SearchResults search(const std::string& query);
     std::vector<TrackItem> get_saved_tracks(int offset, int limit, std::string& err, bool* has_more = nullptr);
-    std::vector<TrackItem> get_playlists(int offset, int limit, std::string& err);
+    std::vector<TrackItem> get_playlists(int offset, int limit, std::string& err, bool* has_more = nullptr);
     PagedTracks get_playlist_items(const std::string& playlist_uri, int offset, int limit, std::string& err);
     PagedTracks get_album_tracks(const std::string& album_uri, const std::string& album_name, const std::string& cover_url, int offset, int limit, std::string& err);
     std::vector<TrackItem> get_top_tracks(int limit, std::string& err);
@@ -45,7 +45,9 @@ public:
     std::vector<DeviceItem> get_devices(std::string& err);
 
     bool check_saved_track(const std::string& track_uri);
+    std::vector<int> check_saved_tracks(const std::vector<std::string>& track_uris);
     bool set_saved_track(const std::string& track_uri, bool save, std::string& err);
+    bool fetch_lyrics_lrclib(const std::string& artist, const std::string& track, const std::string& album, int64_t duration_ms, LyricsData& out);
     bool play_uri(const std::string& uri, const std::string& device_id, std::string& err);
     bool play_uris(const std::vector<std::string>& uris, int offset_pos, const std::string& preferred_device_name, std::string& err);
     bool play_in_context(const std::string& context_uri, const std::string& track_uri, const std::string& preferred_device_name, std::string& err);
@@ -66,10 +68,10 @@ public:
 
 private:
     AppConfig& cfg_;
-    mutable std::mutex mtx_;
+    std::mutex refresh_mutex_;
+    uint64_t auth_generation_ = 0; // guarded by config_mutex
 
-    bool ensure_valid_token(std::string& token_out, std::string& err);
-    bool refresh_token_locked(std::string& err);
+    bool ensure_valid_token(std::string& token_out, std::string& err, bool rejected = false);
     bool api_call(const std::string& method, const std::string& path_and_query,
                   const std::string& body, int& status_out, std::string& resp_out, std::string& err);
     bool play_payload_with_fallback(const std::string& payload, const std::string& preferred_device_name, std::string& err);

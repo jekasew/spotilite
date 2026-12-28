@@ -53,6 +53,7 @@ public:
     static bool download_official_soloist(const std::wstring& dest_exe, std::string& err);
 
 private:
+    std::mutex lifecycle_mtx_;
     mutable std::mutex mtx_;
     PlayerSnapshot state_;
     AppConfig cfg_;
@@ -67,6 +68,7 @@ private:
     std::atomic<bool> running_{false};
     std::thread worker_;
 
+    void stop_locked();
     void worker_loop();
     bool launch_soloist_process(std::string& err);
     void terminate_soloist_process();

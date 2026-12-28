@@ -142,4 +142,16 @@ inline std::string trim(const std::string& s) {
     return s.substr(a, b - a);
 }
 
+inline bool utf8_contains_icase(const std::string& haystack, const std::string& needle) {
+    if (needle.empty()) return true;
+    if (haystack.empty()) return false;
+    std::wstring hw = utf8_to_wide(haystack);
+    std::wstring nw = utf8_to_wide(needle);
+    if (nw.empty()) return true;
+    if (hw.empty()) return false;
+    CharLowerBuffW(hw.data(), static_cast<DWORD>(hw.size()));
+    CharLowerBuffW(nw.data(), static_cast<DWORD>(nw.size()));
+    return hw.find(nw) != std::wstring::npos;
+}
+
 } // namespace sl

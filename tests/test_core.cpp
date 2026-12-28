@@ -6,6 +6,9 @@
 #include "player_state.hpp"
 #include "soloist_manager.hpp"
 #include "ws_client.hpp"
+#include "config.hpp"
+#include "audio_viz.hpp"
+#include <cmath>
 #include <cassert>
 #include <cstdio>
 #include <string>
@@ -246,6 +249,43 @@ void test_real_soloist_json() {
 
 } // namespace
 
+void test_lrc_filter_and_hotkeys() {
+    assert(sl::utf8_contains_icase("Привет, Spotify Мир", "SPOTIFY"));
+    assert(sl::utf8_contains_icase("Привет, Spotify Мир", "привет"));
+    assert(!sl::utf8_contains_icase("Hello World", "Missing"));
+
+    std::string lrc = "[00:12.50] First line\n[01:02.00][01:30.25] Chorus line\n";
+    auto lines = sl::parse_lrc_lines(lrc);
+    assert(lines.size() == 3);
+    assert(lines[0].time_ms == 12500 && lines[0].text == "First line");
+    assert(lines[1].time_ms == 62000 && lines[1].text == "Chorus line");
+    assert(lines[2].time_ms == 90250 && lines[2].text == "Chorus line");
+
+    UINT mods = 0, vk = 0;
+    assert(sl::parse_hotkey_spec("Ctrl+Alt+Space", mods, vk));
+    assert((mods & MOD_CONTROL) && (mods & MOD_ALT) && vk == VK_SPACE);
+    assert(sl::format_hotkey_spec(MOD_CONTROL | MOD_ALT, VK_SPACE) == "Ctrl+Alt+Space");
+    assert(sl::parse_hotkey_spec("F9", mods, vk) && vk == VK_F9);
+}
+
+void test_visualizer_fft() {
+    std::array<float, sl::kVizFftSize> sine{};
+    for (size_t i = 0; i < sl::kVizFftSize; ++i) {
+        sine[i] = 0.6f * std::sin(6.2831853f * 100.0f * static_cast<float>(i) / 48000.0f);
+    }
+    float macro = 0.32f;
+    std::array<float, sl::kVizBands> bands{};
+    sl::compute_musical_bands(sine, 0, 48000, macro, bands);
+    // Bass band around 100 Hz should be active while top treble bands remain near zero
+    float bass_peak = std::max(bands[2], std::max(bands[3], bands[4]));
+    assert(bass_peak > 0.3f);
+    assert(bands[sl::kVizBands - 1] < bass_peak * 0.35f);
+
+    std::array<float, sl::kVizFftSize> silence{};
+    sl::compute_musical_bands(silence, 0, 48000, macro, bands);
+    for (float b : bands) assert(b == 0.0f);
+}
+
 int main() {
     WSADATA wsa{};
     WSAStartup(MAKEWORD(2, 2), &wsa);
@@ -255,6 +295,8 @@ int main() {
     test_player_interpolation();
     test_websocket_loopback();
     test_real_soloist_json();
+    test_lrc_filter_and_hotkeys();
+    test_visualizer_fft();
     WSACleanup();
     std::printf("ALL SPOTILITE CORE TESTS PASSED\n");
     return 0;

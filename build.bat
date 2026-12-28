@@ -17,31 +17,23 @@ if %ERRORLEVEL% NEQ 0 (
     exit /b 1
 )
 
-echo Building SpotiLite.exe (C++20 Native Win32)...
-windres src/app.rc -O coff -o src/app_res.o
+if not exist build mkdir build
+where mingw32-make >nul 2>&1
 if %ERRORLEVEL% NEQ 0 (
-    echo [ERROR] Resource compilation failed.
+    echo [ERROR] Install mingw32-make or use w64devkit.
     exit /b 1
 )
-
-g++ -std=c++20 -O2 -s -Wall -Wextra -mwindows -municode ^
-    -I src ^
-    src/main.cpp ^
-    src/main_window.cpp ^
-    src/settings_dialog.cpp ^
-    src/soloist_manager.cpp ^
-    src/spotify_api.cpp ^
-    src/http_client.cpp ^
-    src/ws_client.cpp ^
-    src/config.cpp ^
-    src/app_res.o ^
-    -lgdiplus -lgdi32 -luser32 -lcomctl32 -lcomdlg32 -lshell32 -ldwmapi -lwinhttp -lws2_32 -lcrypt32 -lbcrypt -lpsapi -lshlwapi -lole32 ^
-    -o SpotiLite.exe
-
-set "BUILD_ERR=%ERRORLEVEL%"
-if exist src\app_res.o del /q src\app_res.o
-if %BUILD_ERR% NEQ 0 (
-    echo [ERROR] Build failed.
+for %%T in (test bench examples) do if /i "%~1"=="%%T" (
+    mingw32-make -j4 %%T
+    if errorlevel 1 exit /b 1
+    exit /b 0
+)
+mingw32-make -j4 all
+if errorlevel 1 exit /b 1
+if /i "%~1"=="build-only" exit /b 0
+copy /y "build\SpotiLite.exe" "SpotiLite.exe" >nul
+if errorlevel 1 (
+    echo [INFO] Built build\SpotiLite.exe. Close the running player and run build.bat to install.
     exit /b 1
 )
 echo [OK] SpotiLite.exe built successfully.
